@@ -1,21 +1,23 @@
 # pytest-modal
 
-Run a pytest session's tests across [Modal](https://modal.com) sandboxes by adding `--modal` to the
-command you already run. An alpha: it works end to end, and its options and behaviour may still change.
+Run a pytest session's tests across [Modal](https://modal.com) sandboxes with `--modal`. Useful for CI and remote-exec workflows I reckon.  
+  
+Currently in alpha!
 
 ## Quickstart
 
-You need Python 3.10 or later, a project whose tests run with `pytest`, and a
-[Modal account](https://modal.com/signup).
+- Python 3.10+ 
+- [Modal account](https://modal.com/signup)
 
 ```
-pip install pytest-modal    # into the environment you run pytest from
-modal setup                 # once: opens a browser and stores a token on this machine
+pip install pytest-modal
+modal setup
 pytest --modal
 ```
 
-The first run builds an image holding the packages of that environment, then starts the sandboxes and
-reports each test as it finishes. For a project of 20 one-second tests in four files:
+The first run builds a fresh image from the environment.
+
+Sample output:
 
 ```
 $ pytest --modal
@@ -33,128 +35,81 @@ modal: test_b.py took 5.0s of the 7.1s; --modal-group-by=test would split its te
 ============================= 20 passed in 13.03s ==============================
 ```
 
-The last two `modal:` lines are the run in brief: four sandboxes ran 20.0 s of tests in 7.1 s, after 5.7 s
-spent on the image (20.8 s for an environment none of whose packages Modal had seen), and one file of
-five tests is as long as the whole run. The image is kept, so the next run of the same project ends with
-`20 passed in 7.74s`, where plain `pytest` takes 20.03 s. Sandboxes are billed as any other use of Modal
-is.
+`pytest --modal --modal-backend=local` shards over local subprocesses  
+instead (skips Modal account requirement). 
 
-To try it without an account, `pytest --modal --modal-backend=local` shards over local subprocesses
-instead. The same command takes these options, which the sections below explain:
+Some more flags below:
 
 ```
-pytest --modal                         # as many sandboxes as shorten the run
-pytest --modal --modal-shards=8
-pytest --modal --modal-group-by=test   # split inside files too
-pytest --modal --modal-collect=remote  # this process imports no test code
-pytest --modal --modal-backend=local   # subprocesses instead of sandboxes, needs no Modal account
+--modal-shards=8              # exact shard count
+--modal-max-shards=8          # cap auto concurrency
+--modal-group-by=test         # split inside files too
+--modal-collect=local|remote  # discover tests locally or in a sandbox
+--modal-backend=local         # subprocesses instead of sandboxes
 ```
 
-The terminal output, the exit code, `-k`, `-m`, `-x`, `--lf`, `--junitxml`, `--cov` and the warnings
-summary behave as in a plain run.
+## Implementation
 
-## How it works
+1. `pytest` becomes Modal controller - lists tests and shards accordingly
+2. `--modal-group-by=test` allows by-test sharding (default is per-file)
+   1. `xdist_group`s stay together
+   2. shards run tests in serial order
+3. A Modal Sandbox is spawned per-shard from a cached image or filesystem snapshot.
+   1. Test results are written in JSON to stdout.
+4. `pytest` controller feeds reports to downstream hooks.
+   1. terminal reporter, junitxml, pytest-cov and other reporting plugins work as expected
 
-1. The pytest process you start is the controller. It lists the tests and runs none.
-2. It splits the tests into shards. A file stays in one shard unless `--modal-group-by=test`; tests sharing
-   an `xdist_group` mark stay together; a shard runs its tests in the order a plain run would.
-3. Each shard is one sandbox. It runs pytest on its tests and writes every report to stdout as a JSON line.
-4. The controller feeds those reports to pytest's own report hooks, so the terminal reporter, junitxml,
-   pytest-cov and other reporting plugins see them as if the tests had run in the controller.
+### Caching
 
-### Where the sandboxes get the project
+- **Outside Modal (`upload`, default on laptops/CI):** builds/reuses a `debian_slim` image matching your local Python minor version and packages, then uploads the repo on top. Override with `pytest_modal_image`.
+- **Inside a Modal sandbox (`disk`):** snapshots the current sandbox's filesystem (including build artifacts) and fans shards out from it.
+- **Explicit ID (`--modal-from=sb-...` or `im-...`):** snapshots that sandbox or boots from that image directly; `--modal-workdir` sets the working directory.
 
-- **Upload** (the default outside Modal): an image plus the project directory at the same absolute path.
-  The default image is `debian_slim` with this Python minor version and the packages of the environment
-  pytest runs in, at the same versions; a package installed from a path (`pip install -e .`) goes up as
-  it is installed. Return another image from `pytest_modal_image` when that does not fit: system
-  packages, a private index, packages that have no Linux build.
-- **Disk** (the default inside a Modal sandbox): a snapshot of the sandbox the controller runs in. A runner
-  sandbox installs and builds as usual, then `pytest --modal` fans the tests out to copies of its disk, with
-  the same paths, working directory and environment, less the variables starting with `MODAL_`.
-- **A sandbox or image named by id** (`--modal-from=sb-...` or `im-...`): the controller runs somewhere
-  else, snapshots that sandbox (or takes that image) and starts the shards from it, in the directory given
-  by `--modal-workdir`. Collection is remote, the sandbox needs pytest and neither this plugin nor a Modal
-  token, and the controller needs none of the project: `pip install pytest-modal` and the same pytest
-  version are enough.
+### Weighting
 
-`--modal-from=upload|disk|ID` overrides the choice.
+- `--modal-shards=auto` collects job history automatically from `.pytest_cache` and weighs by number of tests first (if bootstrapping), else by wall time per test.
+- Weights are also synced to the `pytest-modal` Modal Dict so ephemeral CI runners stay warm across runs.
 
-### How many sandboxes
+### Modal-side Deployments
 
-No number of sandboxes finishes before the heaviest group (a file, by default) does. `--modal-shards=auto`
-fills shards to half that group's weight, and to no less than a shard was measured to cost besides its
-tests (a sandbox and an interpreter to start, files to collect), up to `--modal-max-shards`. A number given
-to `--modal-shards` is used as given, however large; shards start 128 at a time, the heaviest first, and
-the summary line says how long the last one waited. Weights are the wall time each test cost its shard in
-earlier runs; a test never seen weighs the median. They are kept in `.pytest_cache` and, for machines that
-keep no cache between runs, in a Modal Dict named `pytest-modal` in the environment the run uses. The entry
-is named after where the repository was cloned from (`github.com/you/project`, without credentials), so
-checkouts on different machines share it; outside a repository, after the root directory, and
-`modal_project` names it otherwise. A run of the whole suite replaces what was kept; a run of part of it
-adds to it.
+- Instantiates an ephemeral app called `pytest-modal` (or override `--modal-app`)
+- Sandboxes are tagged `pytest-modal=<app name>` and `pytest-modal-shard=<modalN or collect>`
+- Dict of shard weights has 7d TTL.
 
-### What a run leaves on Modal
+### CI & Credentials
 
-- One app per run, named `pytest-modal` (`--modal-app`). It is ephemeral, which is what lets Modal stop the
-  sandboxes of a controller that died, and like the app of a `modal run` it stays listed as stopped. Its
-  id is printed when the app starts (`modal: app ap-...`) and again in the summary line;
-  `modal app stop ap-...` ends a run from elsewhere.
-- Sandboxes tagged `pytest-modal=<app name>` and `pytest-modal-shard=<modalN or collect>`, besides the tags
-  your `pytest_modal_sandbox` hook returns: `modal.Sandbox.list(app_id="ap-...", tags={"pytest-modal-shard":
-  "modal3"})` is the sandbox of one shard.
-- The disk snapshot of a run is deleted when the run ends, and expires after `modal_timeout` if the
-  controller died first.
-- The Dict of weights; an entry expires after a week without use.
-
-## Credentials
-
-The controller is the only process that talks to Modal. It needs to create an app, build an image and
-create sandboxes: a Contributor in one environment.
-
-- **Your machine**: the profile `modal token new` wrote.
-- **CI**: `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in the job's environment, and `MODAL_ENVIRONMENT`. Use
-  a [service user](https://modal.com/docs/guide/service-users) that is Contributor in an environment kept
-  for test runs, created with an expiry if it should not live long
-  (`modal workspace service-users create NAME --expires-in 90d`), and not a person's token.
-- **Inside a Modal sandbox**: a sandbox has no Modal identity of its own. Either pass the two variables to
-  the `pytest --modal` command alone (`sandbox.exec(..., secrets=[...])`), or keep the token out of the
-  sandbox altogether: run `pytest --modal --modal-from=<sandbox id>` from the process that created it.
-
-The controller signs in before it imports any of the project, then removes the token from its own
-environment. Shards never receive it, so tests cannot read it. Code that runs in the same sandbox as the
-controller (a `conftest.py` it imports during local collection, a build step that left a process behind) is
-not kept from it by this: for code you do not trust, use `--modal-from=<sandbox id>`.
-
-## Listing the tests
-
-- `--modal-collect=local` (default): the controller collects as pytest always does, so the tests' imports
-  must work where it runs.
-- `--modal-collect=remote`: the interpreter that runs the tests lists them, in a sandbox, or in a
-  subprocess while the disk snapshot is taken when the shards start from this disk. The controller loads no
-  `conftest.py` and imports no test module, and can be a different interpreter from the one in the shards
-  (`modal_python`). Options a `conftest.py` defines go through `--modal-args="--runslow"`.
+- Locally, `modal setup` is enough.
+- In CI, set `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, and `MODAL_ENVIRONMENT` using a [service user](https://modal.com/docs/guide/service-users) with the Contributor role on a dedicated environment.
+- Shards never inherit `MODAL_*` env vars, so test code cannot read the token.
 
 ## Configuration
 
-Options: `--modal-shards`, `--modal-max-shards` (1024, or 64 local processes), `--modal-group-by=file|test`,
-`--modal-collect=local|remote`, `--modal-from=auto|upload|disk|ID`, `--modal-workdir`, `--modal-retries` (2),
-`--modal-args`, `--modal-backend=modal|local`, `--modal-app`.
+### CLI flags
 
-Ini values:
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--modal` | off | Run tests sharded across Modal sandboxes. |
+| `--modal-shards` | `auto` | Exact number of shards (`N`), or `auto` to size from past test timings. Explicit `N` is not capped by `--modal-max-shards`. |
+| `--modal-max-shards` | `1024` (`64` on `local`) | Upper bound on shard count when `--modal-shards=auto`. |
+| `--modal-group-by` | `file` | `file` keeps each test file in one shard; `test` splits individual tests across shards. |
+| `--modal-collect` | `local` (`remote` for `--modal-from=ID`) | `local` discovers tests in the controller process; `remote` discovers them in a sandbox (no local `conftest.py` or test imports). |
+| `--modal-from` | `auto` | Where shards get the project: `upload` (build image + upload repo), `disk` (snapshot current sandbox), `auto` (`disk` inside a sandbox, else `upload`), or a sandbox/image ID (`sb-...` / `im-...`). |
+| `--modal-workdir` | image `WORKDIR` | Working directory inside shards when using `--modal-from=sb-...` or `im-...`. |
+| `--modal-retries` | `2` | Retries for a shard whose sandbox fails before running any tests. |
+| `--modal-args` | `""` | Extra pytest arguments passed only to shards (for custom `conftest.py` flags when using `--modal-collect=remote`). |
+| `--modal-backend` | `modal` | `modal` runs shards in Modal sandboxes; `local` runs them as local subprocesses (no Modal account needed). |
+| `--modal-app` | `pytest-modal` | Name of the ephemeral Modal app created for the run. |
 
-| Name | Meaning |
-| --- | --- |
-| `modal_isolate` | Each line: patterns for test files that run together in a sandbox of their own |
-| `modal_python` | Interpreter the shards run |
-| `modal_project` | Name the weights are kept under on Modal |
-| `modal_conf` | File with the hooks below (`modal_conf.py`) |
-| `modal_timeout` | Seconds a sandbox may live (3600) |
-| `modal_start_timeout` | Seconds a shard may take to start before it is replaced (300); see below |
+### `pytest.ini` / `pyproject.toml` options
 
-`modal_isolate` is for order dependencies a suite has and does not declare: files that pass only in a
-process that also loaded another file go on one line, and a file that fails after certain others goes on a
-line by itself.
+| Option | Default | What it does |
+| --- | --- | --- |
+| `modal_conf` | `modal_conf.py` | Path to the controller-only hooks file (`pytest_modal_image`, `pytest_modal_sandbox`). |
+| `modal_isolate` | empty | List of lines of glob patterns; files on the same line run together in a dedicated shard (for undeclared order dependencies). |
+| `modal_python` | `python` (current interpreter in `disk`/`local` mode) | Python executable invoked inside shards. |
+| `modal_project` | git `origin` URL (else root dir name) | Key for storing per-test timing weights in the `pytest-modal` Modal Dict. |
+| `modal_timeout` | `3600` | Max lifetime in seconds for each sandbox (and disk snapshot TTL). |
+| `modal_start_timeout` | `300` | Max seconds a shard may take to start before it is replaced. |
 
 Hooks go in `modal_conf.py` next to the pytest configuration. Only the controller loads it, so it can
 import `modal`:
@@ -174,9 +129,9 @@ def pytest_modal_sandbox(config):  # keyword arguments for modal.Sandbox.create
 ## What a shard changes for the tests
 
 - Session-scoped fixtures set up and tear down once per sandbox. Module-scoped fixtures run once per file
-  while files stay whole. `PYTEST_MODAL_SHARD` and `PYTEST_MODAL_SHARDS` tell a fixture where it is.
+while files stay whole. `PYTEST_MODAL_SHARD` and `PYTEST_MODAL_SHARDS` tell a fixture where it is.
 - Coverage: with `--cov`, each shard's data comes back and pytest-cov combines it; the report and
-  `--cov-fail-under` use the combined result.
+`--cov-fail-under` use the combined result.
 - A file skipped as a whole and warnings raised in a sandbox are reported once, as in a plain run.
 
 ## When something goes wrong
@@ -251,24 +206,24 @@ counts as a plain run. With a warm build the six rows finish in 15 to 21 s; a ro
 
 - `pyproject.toml` registers `pytest_modal.plugin` under the `pytest11` entry point.
 - `src/pytest_modal/plugin.py`: the controller. `worker.py`: the hooks loaded in each shard, needing only
-  pytest. `plan.py`: the shard plan. `backends.py`: sandboxes or subprocesses. `hookspecs.py`: the hooks.
+pytest. `plan.py`: the shard plan. `backends.py`: sandboxes or subprocesses. `hookspecs.py`: the hooks.
 - `uv run pytest` drives real pytest runs through `pytester` with the local backend.
 - `PYTEST_MODAL_LIVE=1 uv run pytest tests/live` runs against Modal with the active profile: upload,
-  disk snapshots on both sandbox runtimes, a lost sandbox and a killed controller. The disk tests pass the
-  profile's token to the one `pytest` command inside their runner sandbox.
+disk snapshots on both sandbox runtimes, a lost sandbox and a killed controller. The disk tests pass the
+profile's token to the one `pytest` command inside their runner sandbox.
 
 ## Not done
 
 - With `-s`, what a test wrote is shown when that test finishes, not while it runs. `--pdb` and `--trace`
-  are refused: there is no terminal where the test runs.
+are refused: there is no terminal where the test runs.
 - The controller is one process with a thread per shard and starts about 80 shards a second. Starting a
-  thousand in a second or two would take sandboxes driven from several processes.
+thousand in a second or two would take sandboxes driven from several processes.
 - On a first run, with no weights, the auto shard count counts tests: a file holding half the tests gets
-  half the weight whatever it costs, and with `--modal-group-by=test` it asks for a sandbox for each test,
-  up to `--modal-max-shards`. Later runs plan from what the tests took.
+half the weight whatever it costs, and with `--modal-group-by=test` it asks for a sandbox for each test,
+up to `--modal-max-shards`. Later runs plan from what the tests took.
 - A shard collects the whole of each file it has a test from.
 - With `--modal-from=ID` the controller has none of the project, so `--cov` reports need the sources at the
-  same paths where it runs, and options a plugin of the project defines go through `--modal-args`.
+same paths where it runs, and options a plugin of the project defines go through `--modal-args`.
 - The default image cannot mirror what an index does not have for Linux; such environments need the
-  `pytest_modal_image` hook.
+`pytest_modal_image` hook.
 - The controller is tested on Linux and on macOS (arm64), not on Windows; sandboxes are Linux.
