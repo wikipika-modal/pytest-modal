@@ -1,7 +1,7 @@
 name: Release
 
-# Uploads to PyPI when a person publishes a GitHub release, and at no other time. PyPI trusts this
-# workflow in the "pypi" environment of this repository (trusted publishing), so there is no token.
+# Uploads to PyPI when a person publishes a GitHub release, and at no other time. Uses the
+# PYPI_API_TOKEN secret when set, otherwise PyPI trusted publishing in the "pypi" environment.
 on:
   release:
     types: [published]
@@ -44,3 +44,5 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
