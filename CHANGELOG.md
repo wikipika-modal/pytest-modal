@@ -3,6 +3,10 @@
 What changed in each release of pytest-modal, newest first. While the version starts with 0, any release
 may change options and behaviour.
 
+## 0.0.3
+
+The README gives CLI flags more room and compares plain pytest and pytest-modal timings in a compact benchmark table.
+
 ## 0.0.2
 
 The PyPI README now includes the revised quickstart, CI credential setup, and tables of CLI flags and configuration options.

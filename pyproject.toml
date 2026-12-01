@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pytest-modal"
-version = "0.0.2"
+version = "0.0.3"
 description = "Run a pytest session's tests across Modal sandboxes"
 readme = "README.md"
 requires-python = ">=3.10"

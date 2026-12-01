@@ -1,7 +1,7 @@
 # pytest-modal
 
 Run a pytest session's tests across [Modal](https://modal.com) sandboxes with `--modal`. Useful for CI and remote-exec workflows I reckon.  
-  
+
 Currently in alpha!
 
 ## Quickstart
@@ -35,19 +35,6 @@ modal: test_b.py took 5.0s of the 7.1s; --modal-group-by=test would split its te
 ============================= 20 passed in 13.03s ==============================
 ```
 
-`pytest --modal --modal-backend=local` shards over local subprocesses  
-instead (skips Modal account requirement). 
-
-Some more flags below:
-
-```
---modal-shards=8              # exact shard count
---modal-max-shards=8          # cap auto concurrency
---modal-group-by=test         # split inside files too
---modal-collect=local|remote  # discover tests locally or in a sandbox
---modal-backend=local         # subprocesses instead of sandboxes
-```
-
 ## Implementation
 
 1. `pytest` becomes Modal controller - lists tests and shards accordingly
@@ -61,9 +48,9 @@ Some more flags below:
 
 ### Caching
 
-- **Outside Modal (`upload`, default on laptops/CI):** builds/reuses a `debian_slim` image matching your local Python minor version and packages, then uploads the repo on top. Override with `pytest_modal_image`.
-- **Inside a Modal sandbox (`disk`):** snapshots the current sandbox's filesystem (including build artifacts) and fans shards out from it.
-- **Explicit ID (`--modal-from=sb-...` or `im-...`):** snapshots that sandbox or boots from that image directly; `--modal-workdir` sets the working directory.
+- **Outside Modal (**`upload`**, default on laptops/CI):** builds/reuses a `debian_slim` image matching your local Python minor version and packages, then uploads the repo on top. Override with `pytest_modal_image`.
+- **Inside a Modal sandbox (**`disk`**):** snapshots the current sandbox's filesystem (including build artifacts) and fans shards out from it.
+- **Explicit ID (**`--modal-from=sb-...` **or** `im-...`**):** snapshots that sandbox or boots from that image directly; `--modal-workdir` sets the working directory.
 
 ### Weighting
 
@@ -80,13 +67,13 @@ Some more flags below:
 
 - Locally, `modal setup` is enough.
 - In CI, set `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, and `MODAL_ENVIRONMENT` using a [service user](https://modal.com/docs/guide/service-users) with the Contributor role on a dedicated environment.
-- Shards never inherit `MODAL_*` env vars, so test code cannot read the token.
+- `MODAL_*` env vars are alway scrubbed from shards. 
 
 ## Configuration
 
 ### CLI flags
 
-| Flag | Default | What it does |
+| Command‑line flag name | Default | What it does |
 | --- | --- | --- |
 | `--modal` | off | Run tests sharded across Modal sandboxes. |
 | `--modal-shards` | `auto` | Exact number of shards (`N`), or `auto` to size from past test timings. Explicit `N` is not capped by `--modal-max-shards`. |
@@ -111,8 +98,7 @@ Some more flags below:
 | `modal_timeout` | `3600` | Max lifetime in seconds for each sandbox (and disk snapshot TTL). |
 | `modal_start_timeout` | `300` | Max seconds a shard may take to start before it is replaced. |
 
-Hooks go in `modal_conf.py` next to the pytest configuration. Only the controller loads it, so it can
-import `modal`:
+Hooks go in `modal_conf.py` next to the pytest configuration, or wherever you specify.
 
 ```python
 import modal
@@ -126,7 +112,7 @@ def pytest_modal_sandbox(config):  # keyword arguments for modal.Sandbox.create
     return {"cpu": (0.125, 8), "gpu": "T4"}
 ```
 
-## What a shard changes for the tests
+## Shard semantics
 
 - Session-scoped fixtures set up and tear down once per sandbox. Module-scoped fixtures run once per file
 while files stay whole. `PYTEST_MODAL_SHARD` and `PYTEST_MODAL_SHARDS` tell a fixture where it is.
@@ -134,7 +120,7 @@ while files stay whole. `PYTEST_MODAL_SHARD` and `PYTEST_MODAL_SHARDS` tell a fi
 `--cov-fail-under` use the combined result.
 - A file skipped as a whole and warnings raised in a sandbox are reported once, as in a plain run.
 
-## When something goes wrong
+## Troubleshooting
 
 | Event | Result |
 | --- | --- |
@@ -151,56 +137,14 @@ while files stay whole. `PYTEST_MODAL_SHARD` and `PYTEST_MODAL_SHARDS` tell a fi
 
 ## Measured
 
-`pytest example --modal`: 28 tests holding 24.2 s of test time, from a cloud VM, one run each.
+| Suite | Sharding | Plain pytest | pytest-modal |
+| --- | --- | ---: | ---: |
+| [mpmath](https://github.com/mpmath/mpmath) | Upload, by file (9 shards, cached timings) | 560 s | 156 s |
+| mpmath | Upload, by test (42 shards) | 560 s | 40 s |
+| mpmath | Disk snapshot, by test (28 shards) | 576 s | 61 s |
+| pybind11 | Disk snapshot of a warm build, default shard count | 14–129 s | 5–19 s |
 
-| Shards | Wall |
-| --- | --- |
-| 5 (one per file), image not yet built | 14.3 s |
-| 5 (one per file) | 7.8 s |
-| 25 (`--modal-group-by=test`) | 4.7 s |
-
-[mpmath](https://github.com/mpmath/mpmath)'s suite (2,765 tests with its doctests; pure Python; needs
-hypothesis, pexpect, ipython and pytest-timeout), with no configuration for this plugin. Plain pytest takes
-560 s on the same cloud VM and 576 s in a sandbox. One run each:
-
-| Where the shards get the project | Run | Shards | Wall |
-| --- | --- | --- | --- |
-| Upload | first: no weights, image built (11 s) | 4 | 210 s |
-| Upload | later: kept weights | 9 | 156 s |
-| Upload | `--modal-group-by=test` | 42 | 40 s |
-| Disk, pytest inside a runner sandbox | first | 4 | 232 s |
-| Disk | later | 8 | 192 s |
-| Disk | `--modal-group-by=test` | 28 | 61 s |
-| `--modal-from=<sandbox id>`, pytest outside it | `--modal-group-by=test` | 64 | 44 s |
-
-In each row every test has the outcome it has in a plain run (the junit files compared test by test), also
-with `--modal-collect=remote`, `--cov`, `-k`, `-x`, `--lf` and a failing test. With files kept whole the
-run is as long as the suite's longest file, 136 s here, which is why `--modal-group-by=test` is four times
-faster. Coverage came to the same 21,845 statements; 5 lines differed, all reached only by tests that draw
-unseeded random numbers.
-
-The same suite with `--modal-group-by=test` and the shard count given, up to a sandbox for each test. One
-test of 44 s bounds every one of these runs (31 to 53 s), so the columns are what the count changes. Upload;
-a disk snapshot gives much the same.
-
-| Shards | A shard is up in (median) | The last one is up after | Controller CPU | Sandbox-seconds |
-| --- | --- | --- | --- | --- |
-| 64 | 1.3 s | 4.3 s | 2.9 s | 1,158 |
-| 128 | 1.3 s | 2.7 s | 3.4 s | 1,424 |
-| 256 | 1.4 s | 3.7 s | 4.7 s | 2,001 |
-| 512 | 1.6 s | 5.2 s | 6.8 s | 2,603 |
-| 1,024 | 1.8 s | 13.9 s | 12.0 s | 4,643 |
-| 2,765 (one per test) | 2.0 s | 30.4 s | 30.8 s | 9,699 |
-
-Every run reports what a plain run does, test by test, with no shard restarted and nothing refused by
-Modal. The controller starts about 80 shards a second on one core, so past a few hundred the later ones
-wait for their turn. A shard costs 3 to 5 s besides its tests, which is why sandbox-seconds grow with the
-count. The controller keeps a thread and about 0.4 MB for each shard: 1.1 GB at 2,765.
-
-pybind11's pytest suite (1,138 to 1,483 tests on each of six interpreters, C++ modules built in a runner
-sandbox, shards from its disk, `--modal-collect=remote`, default shard count): every row reports the same
-counts as a plain run. With a warm build the six rows finish in 15 to 21 s; a row's pytest step takes 5 to
-19 s where a plain run takes 14 to 129 s.
+All 2,765 mpmath tests matched their plain pytest outcomes. The pybind11 times are per interpreter, and test counts matched on all six.
 
 ## Development
 
@@ -214,16 +158,9 @@ profile's token to the one `pytest` command inside their runner sandbox.
 
 ## Not done
 
-- With `-s`, what a test wrote is shown when that test finishes, not while it runs. `--pdb` and `--trace`
-are refused: there is no terminal where the test runs.
-- The controller is one process with a thread per shard and starts about 80 shards a second. Starting a
-thousand in a second or two would take sandboxes driven from several processes.
-- On a first run, with no weights, the auto shard count counts tests: a file holding half the tests gets
-half the weight whatever it costs, and with `--modal-group-by=test` it asks for a sandbox for each test,
-up to `--modal-max-shards`. Later runs plan from what the tests took.
-- A shard collects the whole of each file it has a test from.
-- With `--modal-from=ID` the controller has none of the project, so `--cov` reports need the sources at the
-same paths where it runs, and options a plugin of the project defines go through `--modal-args`.
-- The default image cannot mirror what an index does not have for Linux; such environments need the
-`pytest_modal_image` hook.
-- The controller is tested on Linux and on macOS (arm64), not on Windows; sandboxes are Linux.
+- `-s` shows output when each test finishes. Interactive debugging (`--pdb`, `--trace`) is unsupported, although there's nothing stopping you from inspecting a sandbox on Modal's dashboard.
+- The controller starts about 80 shards per second at maximum...! Probably just needs to scale up.
+- Without timing history, auto sharding uses test counts. Grouping by test can hit `--modal-max-shards` on the first run.
+- With `--modal-from=ID`, coverage needs source files at matching paths on the controller. Pass project-specific flags via `--modal-args`.
+- Dependencies unavailable on Linux package indexes need a custom `pytest_modal_image`.
+- Sandboxes run Linux. The controller is tested on Linux and macOS (arm64).
